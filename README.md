@@ -1,5 +1,7 @@
 # forecast-to-po-planner
 
+[![ci](https://github.com/andrew-myers-collab/forecast-to-po-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/forecast-to-po-planner/actions/workflows/ci.yml)
+
 Buyers turn sales history into purchase orders by hand and often forget the minimum order quantity (MOQ), the pack multiple, and the weekly spend limit of each supplier. This tool forecasts weekly demand per item, applies a days-on-hand target, rounds with MOQ and pack rules, and trims the result to a weekly cap per supplier. Each row says why it was ordered, capped, deferred, or skipped.
 
 ## Quick start
