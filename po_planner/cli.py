@@ -26,7 +26,7 @@ def report(result, extra_line=True):
     end = P.window_end(result["as_of"])
     start = end - datetime.timedelta(weeks=result["weeks"])
     out = [f"As-of {result['as_of']}  history {start} to {end - datetime.timedelta(days=1)} "
-           f"({result['weeks']} weeks)  z={result['z']}"]
+           f"({result['weeks']} weeks)  z={result.get('z_text', result['z'])}"]
     for name, s in sorted(result["suppliers"].items()):
         cap = "none" if s["cap"] is None else s["cap"]
         out.append(f"Supplier {name}  cap {cap}  uncapped {s['uncapped_value']}  "
@@ -93,17 +93,27 @@ def explain_text(row):
         return "\n".join(out + [f"3. n < 4: no history. Stock position IP={c['IP']}.", row["rationale"]])
     out.append(f"3. Outlier clip: median={c['median']} mad={c['mad']} limit={c['clip_limit']}; "
                f"clipped series: {[round(v, 3) for v in c['clipped']]}")
+    if "season" in c:
+        out.append(f"3a. Seasonality: history divided by month index; H(L)={c['season']['H_L']:.4f}, "
+                   f"H(L+target)={c['season']['H_OUT']:.4f}")
     out.append(f"4. Forecast W={c['W']:.4f}/week; sigma={c['sigma']:.4f}")
     if "d" not in c:
         return "\n".join(out + ["5. W is 0: no demand.", row["rationale"]])
     out += [f"5. Daily rate d={c['d']:.4f}; z={c['z']}; lead time L={c['lead_time_days']}; "
-            f"SS={c['SS']}",
-            f"6. IP={c['IP']}  ROP={c['ROP']}  OUT={c['OUT']}"]
+            f"SS={c['SS']}"]
+    if "sd_L" in c:
+        out.append(f"5a. Lead time variance: SS=ceil(z*sqrt((L/7)*sigma^2 + (W/7)^2*sd_L^2)); "
+                   f"sd_L={c['sd_L']}; lead term={c['lead_time_days'] / 7 * c['sigma'] ** 2:.4f}; "
+                   f"sd_L term={c['d'] ** 2 * c['sd_L'] ** 2:.4f}")
+    out.append(f"6. IP={c['IP']}  ROP={c['ROP']}  OUT={c['OUT']}")
     if "raw" not in c:
         return "\n".join(out + ["7. IP > ROP: no order needed."])
     out += [f"7. raw=OUT-IP={c['raw']}; q1=max(raw, MOQ {c['moq']})={c['q1']}; "
-            f"q=ceil(q1/{c['pack_multiple']})*{c['pack_multiple']}={c['q']}",
+            f"q=ceil(q1/{c['pack_multiple']})*{c['pack_multiple']}={c.get('q_before_break', c['q'])}",
             f"8. Cover before delivery: {c['cover_days']:.2f} days"]
+    if "q_before_break" in c:
+        out.append(f"8a. Price break: q {c['q_before_break']} at {c['cost_before_break']} -> "
+                   f"q {c['q']} at {c['break_unit_cost']}")
     if "cap_step" in c:
         out.append(f"9. Cap step: {c['cap_step']}")
     out.append(f"Flags: {', '.join(row['flags']) or 'none'}  Rules: {', '.join(row['rules'])}")
@@ -129,18 +139,34 @@ def build_parser():
         p.add_argument(f"--{a}", required=True)
     p.add_argument("--as-of", required=True, type=_date)
     p.add_argument("--weeks", type=int, default=12)
-    p.add_argument("--z", type=float, default=1.65)
+    p.add_argument("--z", type=float, default=None)
+    p.add_argument("--service-level", type=float, default=None)
+    p.add_argument("--seasonality", default=None)
+    p.add_argument("--price-breaks", default=None)
+    p.add_argument("--break-reach", type=float, default=P.DEFAULT_BREAK_REACH)
     p.add_argument("--out", default="out")
     p.add_argument("--format", choices=["csv", "json", "both"], default="both")
     e = sub.add_parser("explain")
     e.add_argument("--out", required=True)
     e.add_argument("--item", required=True)
-    sub.add_parser("demo")
+    d = sub.add_parser("demo")
+    d.add_argument("--extended", action="store_true")
     return ap
+
+
+def resolve_z(args):
+    """Return (z, z_text). z_text is None unless --service-level sets z."""
+    if args.z is not None and args.service_level is not None:
+        raise P.InputError("use --z or --service-level, not both")
+    if args.service_level is not None:
+        z = P.z_from_service_level(args.service_level)
+        return z, f"{z:.4f}"
+    return (P.DEFAULT_Z if args.z is None else args.z), None
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    ext = False
     try:
         if args.cmd == "generate-sample":
             sample.generate(args.out, args.seed)
@@ -159,15 +185,25 @@ def main(argv=None):
             print(explain_text(row))
             return 0
         if args.cmd == "demo":
-            data, out = os.path.join("demo_out", "sample"), "demo_out"
-            sample.generate(data)
-            args = argparse.Namespace(sales=f"{data}/sales.csv", items=f"{data}/items.csv",
-                                      suppliers=f"{data}/suppliers.csv", as_of=sample.AS_OF,
-                                      weeks=12, z=1.65, out=out, format="both")
-        result = P.plan_files(args.sales, args.items, args.suppliers, args.as_of,
-                              args.weeks, args.z)
+            ext = args.extended
+            out = "demo_out_extended" if ext else "demo_out"
+            data = os.path.join(out, "sample")
+            sample.generate(data, extended=ext)
+            args = argparse.Namespace(
+                sales=f"{data}/sales.csv", items=f"{data}/items.csv",
+                suppliers=f"{data}/suppliers.csv", as_of=sample.AS_OF, weeks=12, z=None,
+                service_level=0.95 if ext else None, out=out, format="both",
+                seasonality=f"{data}/seasonality.csv" if ext else None,
+                price_breaks=f"{data}/price_breaks.csv" if ext else None,
+                break_reach=0.15 if ext else P.DEFAULT_BREAK_REACH)
+        z, z_text = resolve_z(args)
+        result = P.plan_files(args.sales, args.items, args.suppliers, args.as_of, args.weeks, z,
+                              args.seasonality, args.price_breaks, args.break_reach, z_text)
         write_outputs(result, args.out, args.format)
         print(report(result), end="")
+        if ext:
+            for name in sample.EXTENDED_ITEMS.values():
+                print("\n" + explain_text(next(r for r in result["rows"] if r["item"] == name)))
         return P.exit_code(result)
     except P.InputError as e:
         print(f"error: {e}", file=sys.stderr)
