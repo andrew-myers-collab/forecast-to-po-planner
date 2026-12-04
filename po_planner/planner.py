@@ -6,13 +6,17 @@ import statistics
 from decimal import Decimal, InvalidOperation
 
 FLAG_RULE = {"LOW_CONF": "FPL002", "OUTLIER_CLIPPED": "FPL003", "MOQ_DRIVEN": "FPL005",
-             "PACK_ROUNDED": "FPL006", "STOCKOUT_RISK": "FPL009", "NO_CAP": "FPL012"}
+             "PACK_ROUNDED": "FPL006", "STOCKOUT_RISK": "FPL009", "NO_CAP": "FPL012",
+             "SEASON_ADJ": "FPL013", "PRICE_BREAK": "FPL014"}
 STATUS_RULE = {"SKIPPED_NO_HISTORY": "FPL001", "NO_ORDER_NEEDED": "FPL004", "CAPPED": "FPL007",
                "DEFERRED_CAP": "FPL008", "ERROR": "FPL010", "NO_DEMAND": "FPL011"}
 SALES_COLS = ["item", "week_start", "qty"]
 ITEM_COLS = ["item", "supplier", "on_hand", "on_order", "lead_time_days", "target_days",
              "moq", "pack_multiple", "unit_cost"]
 SUPPLIER_COLS = ["supplier", "weekly_cap_value"]
+OPTIONAL_ITEM_COLS = ["lead_time_sd_days"]
+DEFAULT_Z = 1.65
+DEFAULT_BREAK_REACH = 0.10
 
 
 class InputError(Exception):
@@ -24,14 +28,19 @@ def ceil6(x):
     return math.ceil(round(x, 6))
 
 
-def read_csv(path, cols):
+def read_csv(path, cols, optional=()):
+    """Read rows. Optional columns that the file lacks read as None."""
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             missing = [c for c in cols if c not in (reader.fieldnames or [])]
             if missing:
                 raise InputError(f"{path}: missing column(s): {', '.join(missing)}")
-            return list(reader)
+            rows = list(reader)
+            for r in rows:
+                for c in optional:
+                    r.setdefault(c, None)
+            return rows
     except OSError as e:
         raise InputError(str(e))
 
@@ -55,8 +64,8 @@ def load_sales(path):
 
 def load_items(path):
     items, seen = [], set()
-    for r in read_csv(path, ITEM_COLS):
-        r = {k: (v or "").strip() for k, v in r.items() if k in ITEM_COLS}
+    for r in read_csv(path, ITEM_COLS, OPTIONAL_ITEM_COLS):
+        r = {k: (v or "").strip() for k, v in r.items() if k in ITEM_COLS + OPTIONAL_ITEM_COLS}
         if r["item"] in seen:
             raise InputError(f"{path}: duplicate item {r['item']}")
         seen.add(r["item"])
@@ -76,6 +85,60 @@ def load_suppliers(path):
             raise InputError(f"{path}: duplicate supplier or negative cap for {name}")
         sup[name] = value
     return sup
+
+
+def z_from_service_level(p):
+    """Convert a service level (0.5 < p < 1) to a z value."""
+    if not 0.5 < p < 1:
+        raise InputError("--service-level must be above 0.5 and below 1")
+    return statistics.NormalDist().inv_cdf(p)
+
+
+def load_seasonality(path):
+    """Return {"default": {month: index}, "items": {item: {month: index}}}."""
+    rows = read_csv(path, ["month", "index"], ["item"])
+    has_item = bool(rows) and rows[0]["item"] is not None
+    default, items = {}, {}
+    for n, r in enumerate(rows, 2):
+        try:
+            month, idx = int((r["month"] or "").strip()), float((r["index"] or "").strip())
+        except ValueError:
+            raise InputError(f"{path} line {n}: bad month or index")
+        if not 1 <= month <= 12 or not math.isfinite(idx) or idx <= 0:
+            raise InputError(f"{path} line {n}: month must be 1 to 12 and index above 0")
+        name = (r["item"] or "").strip() if has_item else "*"
+        if not name:
+            raise InputError(f"{path} line {n}: empty item (use * for the default)")
+        table = default if name == "*" else items.setdefault(name, {})
+        if month in table:
+            raise InputError(f"{path} line {n}: duplicate month {month} for {name}")
+        table[month] = idx
+    if sorted(default) != list(range(1, 13)):
+        raise InputError(f"{path}: the default rows must cover months 1 to 12")
+    return {"default": default, "items": items}
+
+
+def load_price_breaks(path):
+    """Return {item: [(min_qty, unit_cost), ...]}. A bad row sets the item to None (FPL010)."""
+    breaks = {}
+    for n, r in enumerate(read_csv(path, ["item", "min_qty", "unit_cost"]), 2):
+        name = (r["item"] or "").strip()
+        if not name:
+            raise InputError(f"{path} line {n}: empty item")
+        try:
+            row = (int((r["min_qty"] or "").strip()), Decimal((r["unit_cost"] or "").strip()))
+            if row[0] <= 0 or row[1] < 0 or not row[1].is_finite():
+                raise ValueError
+        except (ValueError, InvalidOperation):
+            breaks[name] = None
+            continue
+        if name in breaks and (breaks[name] is None or any(m == row[0] for m, _ in breaks[name])):
+            breaks[name] = None
+        elif name in breaks:
+            breaks[name].append(row)
+        else:
+            breaks[name] = [row]
+    return breaks
 
 
 def window_end(as_of):
@@ -119,11 +182,40 @@ def forecast(series):
             "median": med, "mad": mad, "limit": limit}
 
 
-def levels(fc, lead, target, z):
-    """Daily rate, safety stock, reorder point and order-up-to level."""
+def levels(fc, lead, target, z, sd_l=0, hfun=None):
+    """Daily rate, safety stock, reorder point and order-up-to level.
+
+    sd_l is the lead time standard deviation in days. hfun(x) is the seasonal
+    demand-day sum over x days. Without it, x days count as x.
+    """
     d = fc["W"] / 7
-    ss = ceil6(z * fc["sigma"] * math.sqrt(lead / 7))
-    return {"d": d, "SS": ss, "ROP": ceil6(d * lead + ss), "OUT": ceil6(d * (lead + target) + ss)}
+    if sd_l:
+        ss = ceil6(z * math.sqrt((lead / 7) * fc["sigma"] ** 2 + d ** 2 * sd_l ** 2))
+    else:
+        ss = ceil6(z * fc["sigma"] * math.sqrt(lead / 7))
+    hl, ht = (lead, lead + target) if hfun is None else (hfun(lead), hfun(lead + target))
+    return {"d": d, "SS": ss, "ROP": ceil6(d * hl + ss), "OUT": ceil6(d * ht + ss)}
+
+
+def price_break(q, pack, base_cost, breaks, reach):
+    """Return (qty, unit_cost) after the price break rules.
+
+    The cost is the cost of the highest break the quantity reaches, or the base cost.
+    A higher break wins when it is within reach and the total is not higher.
+    """
+    current = base_cost
+    for min_qty, cost in sorted(breaks):
+        if min_qty <= q:
+            current = cost
+    limit = Decimal(q) * (1 + Decimal(str(reach)))
+    best = None
+    for min_qty, cost in breaks:
+        if min_qty > q:
+            qb = -(-min_qty // pack) * pack
+            total = qb * cost
+            if qb <= limit and total <= q * current and (best is None or (total, qb) < best[:2]):
+                best = (total, qb, cost)
+    return (q, current) if best is None else (best[1], best[2])
 
 
 def order_qty(raw, moq, pack):
@@ -155,6 +247,16 @@ def parse_item(r, suppliers):
         problems.append("unit_cost < 0")
     if r["supplier"] not in suppliers:
         problems.append("unknown supplier")
+    sd = (r.get("lead_time_sd_days") or "").strip()
+    p["sd_l"] = 0.0
+    if sd:
+        try:
+            p["sd_l"] = float(sd)
+            if not math.isfinite(p["sd_l"]) or p["sd_l"] < 0:
+                raise ValueError
+        except ValueError:
+            p["sd_l"] = 0.0
+            problems.append("lead_time_sd_days must be a number >= 0")
     return p, problems
 
 
@@ -164,9 +266,17 @@ def _row(item, supplier, status, rationale, calc, cost=None, flags=()):
             "rationale": rationale, "calc": calc, "cover": None}
 
 
-def plan_item(r, weekly, suppliers, as_of, weeks, z):
+def season_table(seasonality, item):
+    """Month -> index for one item. Item rows override the default rows."""
+    return {**seasonality["default"], **seasonality["items"].get(item, {})}
+
+
+def plan_item(r, weekly, suppliers, as_of, weeks, z, seasonality=None, price_breaks=None,
+              break_reach=DEFAULT_BREAK_REACH):
     p, problems = parse_item(r, suppliers)
     sup = r["supplier"]
+    if price_breaks is not None and r["item"] in price_breaks and price_breaks[r["item"]] is None:
+        problems.append("bad price break row")
     if problems:
         return _row(r["item"], sup, "ERROR", "Bad data: " + "; ".join(problems) + ".",
                     {"problems": problems})
@@ -176,7 +286,20 @@ def plan_item(r, weekly, suppliers, as_of, weeks, z):
     calc = {"as_of": as_of.isoformat(), "window_end": window_end(as_of).isoformat(),
             "weeks": weeks, "z": z, "series": series, "IP": ip, "lead_time_days": lead,
             "target_days": p["target_days"], "moq": p["moq"], "pack_multiple": p["pack_multiple"]}
-    fc = forecast(series)
+    use = series
+    hfun = None
+    if seasonality is not None:
+        table = season_table(seasonality, r["item"])
+        end = window_end(as_of)
+        n = len(series)
+        use = []
+        for k, q in enumerate(series):
+            idx = table[(end - datetime.timedelta(weeks=n - k)).month]
+            use.append(q if idx == 1.0 else q / idx)
+
+        def hfun(x):
+            return sum(table[(as_of + datetime.timedelta(days=k)).month] for k in range(x))
+    fc = forecast(use)
     if fc is None:
         flags = ["STOCKOUT_RISK"] if ip <= 0 else []
         text = f"No history: {len(series)} week(s) of data, need 4. No suggestion."
@@ -185,11 +308,18 @@ def plan_item(r, weekly, suppliers, as_of, weeks, z):
         return _row(r["item"], sup, "SKIPPED_NO_HISTORY", text, calc, cost, flags)
     calc.update({"n": fc["n"], "clipped": fc["values"], "median": fc["median"], "mad": fc["mad"],
                  "clip_limit": fc["limit"], "W": fc["W"], "sigma": fc["sigma"]})
+    if p["sd_l"] > 0:
+        calc["sd_L"] = p["sd_l"]
     if fc["W"] == 0:
         return _row(r["item"], sup, "NO_DEMAND", "Forecast is 0. No order.", calc, cost)
-    lv = levels(fc, lead, p["target_days"], z)
+    lv = levels(fc, lead, p["target_days"], z, p["sd_l"], hfun)
     calc.update(lv)
     flags = list(fc["flags"])
+    if hfun is not None:
+        calc["season"] = {"H_L": hfun(lead), "H_OUT": hfun(lead + p["target_days"])}
+        horizon = (as_of + datetime.timedelta(days=k) for k in range(lead + p["target_days"]))
+        if any(table[d.month] != 1.0 for d in horizon):
+            flags.append("SEASON_ADJ")
     if ip > lv["ROP"]:
         text = f"Stock {ip} is above the reorder point {lv['ROP']}. No order."
         return _row(r["item"], sup, "NO_ORDER_NEEDED", text, calc, cost, flags)
@@ -200,13 +330,24 @@ def plan_item(r, weekly, suppliers, as_of, weeks, z):
         flags.append("MOQ_DRIVEN")
     if q != q1:
         flags.append("PACK_ROUNDED")
-    cover = (ip - lv["d"] * lead) / lv["d"]
+    cover = (ip - lv["d"] * (lead if hfun is None else calc["season"]["H_L"])) / lv["d"]
     calc["cover_days"] = cover
     if round(cover, 6) < 0:
         flags.append("STOCKOUT_RISK")
     text = (f"Forecast {fc['W']:.1f}/week ({lv['d']:.2f}/day), lead {lead} d, SS {lv['SS']}, "
             f"IP {ip}, ROP {lv['ROP']}, OUT {lv['OUT']}, need {raw}, MOQ {p['moq']}, "
             f"pack {p['pack_multiple']}, order {q}.")
+    if price_breaks and price_breaks.get(r["item"]):
+        new_q, new_cost = price_break(q, p["pack_multiple"], cost, price_breaks[r["item"]],
+                                      break_reach)
+        if new_q != q:
+            calc.update({"q_before_break": q, "q": new_q, "cost_before_break": str(cost),
+                         "break_unit_cost": str(new_cost)})
+            text += f" Price break: order {new_q} at {new_cost} (was {q} at {cost})."
+            flags.append("PRICE_BREAK")
+        elif new_cost != cost:
+            text += f" Unit cost {new_cost} from the price break the quantity reaches."
+        q, cost = new_q, new_cost
     row = _row(r["item"], sup, "ORDER", text, calc, cost, flags)
     row["qty"] = row["wanted_qty"] = q
     row["value"] = q * cost
@@ -239,8 +380,12 @@ def allocate_cap(rows, cap):
     return cap - remaining
 
 
-def plan_data(sales, items, suppliers, as_of, weeks=12, z=1.65, use_caps=True):
-    rows = [plan_item(r, sales.get(r["item"], {}), suppliers, as_of, weeks, z) for r in items]
+def plan_data(sales, items, suppliers, as_of, weeks=12, z=DEFAULT_Z, use_caps=True,
+              seasonality=None, price_breaks=None, break_reach=DEFAULT_BREAK_REACH, z_text=None):
+    if not 0 <= break_reach <= 1:
+        raise InputError("--break-reach must be from 0 to 1")
+    rows = [plan_item(r, sales.get(r["item"], {}), suppliers, as_of, weeks, z, seasonality,
+                      price_breaks, break_reach) for r in items]
     summary = {}
     for name, cap in suppliers.items():
         cap = cap if use_caps else None
@@ -257,14 +402,22 @@ def plan_data(sales, items, suppliers, as_of, weeks=12, z=1.65, use_caps=True):
         x["rules"] = sorted({FLAG_RULE[f] for f in x["flags"]} | ({STATUS_RULE[x["status"]]}
                             if x["status"] in STATUS_RULE else set()))
     rows.sort(key=lambda x: (x["supplier"], x["item"]))
-    return {"as_of": as_of, "weeks": weeks, "z": z, "rows": rows, "suppliers": summary}
+    result = {"as_of": as_of, "weeks": weeks, "z": z, "rows": rows, "suppliers": summary}
+    if z_text is not None:
+        result["z_text"] = z_text
+    return result
 
 
-def plan_files(sales_path, items_path, suppliers_path, as_of, weeks=12, z=1.65):
+def plan_files(sales_path, items_path, suppliers_path, as_of, weeks=12, z=DEFAULT_Z,
+               seasonality=None, price_breaks=None, break_reach=DEFAULT_BREAK_REACH, z_text=None):
+    """Load the files and plan. seasonality and price_breaks are file paths."""
     if weeks < 1:
         raise InputError("--weeks must be at least 1")
     return plan_data(load_sales(sales_path), load_items(items_path),
-                     load_suppliers(suppliers_path), as_of, weeks, z)
+                     load_suppliers(suppliers_path), as_of, weeks, z,
+                     seasonality=None if seasonality is None else load_seasonality(seasonality),
+                     price_breaks=None if price_breaks is None else load_price_breaks(price_breaks),
+                     break_reach=break_reach, z_text=z_text)
 
 
 def exit_code(result):
