@@ -137,3 +137,7 @@ With `sigma = 10`: `SS = ceil(1.65 * 10 * sqrt(2)) = 24`.
 Single-week plan only. No roll-forward, multi-echelon stock, PO sending, or ERP access. The forecast is a weighted mean, not a statistical model. Seasonality is one index per calendar month (and optionally per item), not learned from the data. Price breaks use one quantity step per break and do not look at later weeks. When a supplier cap trims a line, the break price stays but the quantity can fall below the break quantity. Lead-time variance needs `lead_time_sd_days` in `items.csv`; there is no estimate from past deliveries.
 
 All data is synthetic.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
